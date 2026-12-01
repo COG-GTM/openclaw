@@ -66,10 +66,102 @@ function setCachedSessionTitleFields(cacheKey: string, stat: fs.Stats, value: Se
   }
 }
 
+function parseTranscriptLineAsMessage(line: string): unknown {
+  if (!line.trim()) {
+    return undefined;
+  }
+  try {
+    const parsed = JSON.parse(line);
+    if (parsed?.message) {
+      return parsed.message;
+    }
+
+    // Compaction entries are not "message" records, but they're useful context for debugging.
+    // Emit a lightweight synthetic message that the Web UI can render as a divider.
+    if (parsed?.type === "compaction") {
+      const ts = typeof parsed.timestamp === "string" ? Date.parse(parsed.timestamp) : Number.NaN;
+      const timestamp = Number.isFinite(ts) ? ts : Date.now();
+      return {
+        role: "system",
+        content: [{ type: "text", text: "Compaction" }],
+        timestamp,
+        __openclaw: {
+          kind: "compaction",
+          id: typeof parsed.id === "string" ? parsed.id : undefined,
+        },
+      };
+    }
+  } catch {
+    // ignore bad lines
+  }
+  return undefined;
+}
+
+const TAIL_READ_CHUNK_BYTES = 256 * 1024;
+const NEWLINE_BYTE = 0x0a;
+const CARRIAGE_RETURN_BYTE = 0x0d;
+
+/**
+ * Returns the last `max` messages of a transcript in file order, reading the file
+ * backwards in chunks so older lines are neither read nor parsed. Lines are split
+ * on raw `\n` bytes (never part of a multi-byte UTF-8 sequence) and decoded one
+ * at a time, matching `readFileSync(..., "utf-8").split(/\r?\n/)`.
+ */
+function readTranscriptTailMessages(filePath: string, max: number): unknown[] {
+  if (max <= 0) {
+    return [];
+  }
+  const tail: unknown[] = [];
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(filePath, "r");
+    let position = fs.fstatSync(fd).size;
+    let carry: Buffer = Buffer.alloc(0);
+    const takeLine = (line: Buffer) => {
+      const end =
+        line.length > 0 && line[line.length - 1] === CARRIAGE_RETURN_BYTE
+          ? line.length - 1
+          : line.length;
+      const message = parseTranscriptLineAsMessage(line.toString("utf-8", 0, end));
+      if (message !== undefined) {
+        tail.push(message);
+      }
+    };
+    while (position > 0 && tail.length < max) {
+      const readLen = Math.min(TAIL_READ_CHUNK_BYTES, position);
+      position -= readLen;
+      const chunk = Buffer.allocUnsafe(readLen);
+      fs.readSync(fd, chunk, 0, readLen, position);
+      const buf = carry.length > 0 ? Buffer.concat([chunk, carry]) : chunk;
+      let lineEnd = buf.length;
+      for (let i = buf.length - 1; i >= 0 && tail.length < max; i--) {
+        if (buf[i] === NEWLINE_BYTE) {
+          takeLine(buf.subarray(i + 1, lineEnd));
+          lineEnd = i;
+        }
+      }
+      carry = buf.subarray(0, lineEnd);
+    }
+    if (position === 0 && tail.length < max) {
+      takeLine(carry);
+    }
+  } finally {
+    if (fd !== undefined) {
+      fs.closeSync(fd);
+    }
+  }
+  return tail.toReversed();
+}
+
+/**
+ * Reads transcript messages in file order. With `maxMessages`, only the last
+ * `maxMessages` messages are returned and only the end of the file is read.
+ */
 export function readSessionMessages(
   sessionId: string,
   storePath: string | undefined,
   sessionFile?: string,
+  maxMessages?: number,
 ): unknown[] {
   const candidates = resolveSessionTranscriptCandidates(sessionId, storePath, sessionFile);
 
@@ -78,36 +170,15 @@ export function readSessionMessages(
     return [];
   }
 
+  if (typeof maxMessages === "number" && Number.isFinite(maxMessages)) {
+    return readTranscriptTailMessages(filePath, Math.max(0, Math.floor(maxMessages)));
+  }
   const lines = fs.readFileSync(filePath, "utf-8").split(/\r?\n/);
   const messages: unknown[] = [];
   for (const line of lines) {
-    if (!line.trim()) {
-      continue;
-    }
-    try {
-      const parsed = JSON.parse(line);
-      if (parsed?.message) {
-        messages.push(parsed.message);
-        continue;
-      }
-
-      // Compaction entries are not "message" records, but they're useful context for debugging.
-      // Emit a lightweight synthetic message that the Web UI can render as a divider.
-      if (parsed?.type === "compaction") {
-        const ts = typeof parsed.timestamp === "string" ? Date.parse(parsed.timestamp) : Number.NaN;
-        const timestamp = Number.isFinite(ts) ? ts : Date.now();
-        messages.push({
-          role: "system",
-          content: [{ type: "text", text: "Compaction" }],
-          timestamp,
-          __openclaw: {
-            kind: "compaction",
-            id: typeof parsed.id === "string" ? parsed.id : undefined,
-          },
-        });
-      }
-    } catch {
-      // ignore bad lines
+    const message = parseTranscriptLineAsMessage(line);
+    if (message !== undefined) {
+      messages.push(message);
     }
   }
   return messages;

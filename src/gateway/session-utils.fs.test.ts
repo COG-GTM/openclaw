@@ -529,6 +529,60 @@ describe("readSessionMessages", () => {
 
     expect(out).toEqual([{ role: "assistant", content: "from-custom-ops" }]);
   });
+  test("maxMessages returns the same tail as slicing the full read", () => {
+    const sessionId = "tail-parity";
+    const transcriptPath = path.join(tmpDir, `${sessionId}.jsonl`);
+    const lines = [JSON.stringify({ type: "session", version: 1, id: sessionId })];
+    for (let i = 0; i < 50; i += 1) {
+      lines.push(JSON.stringify({ message: { role: "user", content: `m${i}` } }));
+      if (i % 10 === 0) {
+        lines.push(
+          JSON.stringify({
+            type: "compaction",
+            id: `comp-${i}`,
+            timestamp: "2026-02-07T00:00:00.000Z",
+          }),
+        );
+      }
+      if (i % 7 === 0) {
+        lines.push("{not json", "", JSON.stringify({ type: "custom", data: {} }));
+      }
+    }
+    fs.writeFileSync(transcriptPath, `${lines.join("\r\n")}\n`, "utf-8");
+
+    const all = readSessionMessages(sessionId, storePath);
+    expect(all).toHaveLength(55);
+    for (const max of [1, 3, 11, 54, 55, 56, 1000]) {
+      expect(readSessionMessages(sessionId, storePath, undefined, max)).toEqual(
+        all.length > max ? all.slice(-max) : all,
+      );
+    }
+    expect(readSessionMessages(sessionId, storePath, undefined, 0)).toEqual([]);
+  });
+
+  test("maxMessages keeps multi-byte text intact across read chunks", () => {
+    const sessionId = "tail-multibyte";
+    const transcriptPath = path.join(tmpDir, `${sessionId}.jsonl`);
+    const lines = [JSON.stringify({ type: "session", version: 1, id: sessionId })];
+    for (let i = 0; i < 400; i += 1) {
+      lines.push(
+        JSON.stringify({
+          message: { role: "assistant", content: `${i} ${"héllo 🦞 世界 ".repeat(150)}` },
+        }),
+      );
+    }
+    fs.writeFileSync(
+      transcriptPath,
+      lines.map((line, i) => `${line}${i % 2 ? "\n" : "\r\n"}`).join(""),
+      "utf-8",
+    );
+
+    const all = readSessionMessages(sessionId, storePath);
+    expect(all).toHaveLength(400);
+    for (const max of [1, 150, 399, 400, 1000]) {
+      expect(readSessionMessages(sessionId, storePath, undefined, max)).toEqual(all.slice(-max));
+    }
+  });
 });
 
 describe("readSessionPreviewItemsFromTranscript", () => {
