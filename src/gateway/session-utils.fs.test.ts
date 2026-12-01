@@ -529,6 +529,137 @@ describe("readSessionMessages", () => {
 
     expect(out).toEqual([{ role: "assistant", content: "from-custom-ops" }]);
   });
+  test("maxMessages returns the same tail as slicing the full read", () => {
+    const sessionId = "tail-parity";
+    const transcriptPath = path.join(tmpDir, `${sessionId}.jsonl`);
+    const lines = [JSON.stringify({ type: "session", version: 1, id: sessionId })];
+    for (let i = 0; i < 50; i += 1) {
+      lines.push(JSON.stringify({ message: { role: "user", content: `m${i}` } }));
+      if (i % 10 === 0) {
+        lines.push(
+          JSON.stringify({
+            type: "compaction",
+            id: `comp-${i}`,
+            timestamp: "2026-02-07T00:00:00.000Z",
+          }),
+        );
+      }
+      if (i % 7 === 0) {
+        lines.push("{not json", "", JSON.stringify({ type: "custom", data: {} }));
+      }
+    }
+    fs.writeFileSync(transcriptPath, `${lines.join("\r\n")}\n`, "utf-8");
+
+    const all = readSessionMessages(sessionId, storePath);
+    expect(all).toHaveLength(55);
+    for (const max of [1, 3, 11, 54, 55, 56, 1000]) {
+      expect(readSessionMessages(sessionId, storePath, undefined, max)).toEqual(
+        all.length > max ? all.slice(-max) : all,
+      );
+    }
+    expect(readSessionMessages(sessionId, storePath, undefined, 0)).toEqual([]);
+  });
+
+  test("maxMessages keeps multi-byte text intact across read chunks", () => {
+    const sessionId = "tail-multibyte";
+    const transcriptPath = path.join(tmpDir, `${sessionId}.jsonl`);
+    const lines = [JSON.stringify({ type: "session", version: 1, id: sessionId })];
+    for (let i = 0; i < 400; i += 1) {
+      lines.push(
+        JSON.stringify({
+          message: { role: "assistant", content: `${i} ${"héllo 🦞 世界 ".repeat(150)}` },
+        }),
+      );
+    }
+    fs.writeFileSync(
+      transcriptPath,
+      lines.map((line, i) => `${line}${i % 2 ? "\n" : "\r\n"}`).join(""),
+      "utf-8",
+    );
+
+    const all = readSessionMessages(sessionId, storePath);
+    expect(all).toHaveLength(400);
+    for (const max of [1, 150, 399, 400, 1000]) {
+      expect(readSessionMessages(sessionId, storePath, undefined, max)).toEqual(all.slice(-max));
+    }
+  });
+  test("maxMessages reads only the end of a large transcript", () => {
+    const sessionId = "tail-early-stop";
+    const transcriptPath = path.join(tmpDir, `${sessionId}.jsonl`);
+    const lines = [JSON.stringify({ type: "session", version: 1, id: sessionId })];
+    for (let i = 0; i < 2000; i += 1) {
+      lines.push(
+        JSON.stringify({ message: { role: "user", content: `${i} ${"x".repeat(1000)}` } }),
+      );
+    }
+    fs.writeFileSync(transcriptPath, `${lines.join("\n")}\n`, "utf-8");
+    const size = fs.statSync(transcriptPath).size;
+
+    const readSync = vi.spyOn(fs, "readSync");
+    const readFileSync = vi.spyOn(fs, "readFileSync");
+    try {
+      const out = readSessionMessages(sessionId, storePath, undefined, 5);
+      expect(out.map((m) => String((m as { content: string }).content).split(" ")[0])).toEqual([
+        "1995",
+        "1996",
+        "1997",
+        "1998",
+        "1999",
+      ]);
+      expect(readFileSync).not.toHaveBeenCalled();
+      const bytesRead = readSync.mock.results.reduce(
+        (sum, r) => sum + (typeof r.value === "number" ? r.value : 0),
+        0,
+      );
+      expect(bytesRead).toBeGreaterThan(0);
+      expect(bytesRead).toBeLessThan(size / 4);
+    } finally {
+      readSync.mockRestore();
+      readFileSync.mockRestore();
+    }
+  });
+
+  test("maxMessages falls back to a full read when the file shrinks mid-scan", () => {
+    const sessionId = "tail-short-read";
+    const transcriptPath = path.join(tmpDir, `${sessionId}.jsonl`);
+    const lines: string[] = [];
+    for (let i = 0; i < 1000; i += 1) {
+      lines.push(JSON.stringify({ message: { role: "user", content: `${i} ${"z".repeat(500)}` } }));
+    }
+    fs.writeFileSync(transcriptPath, `${lines.join("\n")}\n`, "utf-8");
+    const expected = readSessionMessages(sessionId, storePath).slice(-900);
+
+    const realReadSync = fs.readSync;
+    let calls = 0;
+    const readSync = vi.spyOn(fs, "readSync").mockImplementation(((...args: unknown[]) => {
+      calls += 1;
+      // Simulate truncation after the first chunk: the second read comes back short.
+      return calls === 2 ? 0 : (realReadSync as (...a: unknown[]) => number)(...args);
+    }) as typeof fs.readSync);
+    try {
+      expect(readSessionMessages(sessionId, storePath, undefined, 900)).toEqual(expected);
+      expect(calls).toBe(2);
+    } finally {
+      readSync.mockRestore();
+    }
+  });
+
+  test("maxMessages handles one record spanning many read chunks", () => {
+    const sessionId = "tail-huge-record";
+    const transcriptPath = path.join(tmpDir, `${sessionId}.jsonl`);
+    const big = "y".repeat(3 * 1024 * 1024);
+    const lines = [
+      JSON.stringify({ message: { role: "user", content: "before" } }),
+      JSON.stringify({ message: { role: "assistant", content: big } }),
+      JSON.stringify({ message: { role: "user", content: "after" } }),
+    ];
+    fs.writeFileSync(transcriptPath, lines.join("\n"), "utf-8");
+
+    const all = readSessionMessages(sessionId, storePath);
+    for (const max of [1, 2, 3, 4]) {
+      expect(readSessionMessages(sessionId, storePath, undefined, max)).toEqual(all.slice(-max));
+    }
+  });
 });
 
 describe("readSessionPreviewItemsFromTranscript", () => {
