@@ -105,9 +105,10 @@ const CARRIAGE_RETURN_BYTE = 0x0d;
  * Returns the last `max` messages of a transcript in file order, reading the file
  * backwards in chunks so older lines are neither read nor parsed. Lines are split
  * on raw `\n` bytes (never part of a multi-byte UTF-8 sequence) and decoded one
- * at a time, matching `readFileSync(..., "utf-8").split(/\r?\n/)`.
+ * at a time, matching `readFileSync(..., "utf-8").split(/\r?\n/)`. Returns
+ * `undefined` if the file shrank while being read, so the caller can do a full read.
  */
-function readTranscriptTailMessages(filePath: string, max: number): unknown[] {
+function readTranscriptTailMessages(filePath: string, max: number): unknown[] | undefined {
   if (max <= 0) {
     return [];
   }
@@ -116,8 +117,11 @@ function readTranscriptTailMessages(filePath: string, max: number): unknown[] {
   try {
     fd = fs.openSync(filePath, "r");
     let position = fs.fstatSync(fd).size;
-    let carry: Buffer = Buffer.alloc(0);
-    const takeLine = (line: Buffer) => {
+    // Bytes after the last newline seen so far, in file order. Kept as pieces so a
+    // record spanning many chunks is copied once, when its line is complete.
+    let carry: Buffer[] = [];
+    const takeLine = (pieces: Buffer[]) => {
+      const line = pieces.length === 1 ? pieces[0] : Buffer.concat(pieces);
       const end =
         line.length > 0 && line[line.length - 1] === CARRIAGE_RETURN_BYTE
           ? line.length - 1
@@ -131,16 +135,18 @@ function readTranscriptTailMessages(filePath: string, max: number): unknown[] {
       const readLen = Math.min(TAIL_READ_CHUNK_BYTES, position);
       position -= readLen;
       const chunk = Buffer.allocUnsafe(readLen);
-      fs.readSync(fd, chunk, 0, readLen, position);
-      const buf = carry.length > 0 ? Buffer.concat([chunk, carry]) : chunk;
-      let lineEnd = buf.length;
-      for (let i = buf.length - 1; i >= 0 && tail.length < max; i--) {
-        if (buf[i] === NEWLINE_BYTE) {
-          takeLine(buf.subarray(i + 1, lineEnd));
+      if (fs.readSync(fd, chunk, 0, readLen, position) !== readLen) {
+        return undefined;
+      }
+      let lineEnd = readLen;
+      for (let i = readLen - 1; i >= 0 && tail.length < max; i--) {
+        if (chunk[i] === NEWLINE_BYTE) {
+          takeLine([chunk.subarray(i + 1, lineEnd), ...carry]);
+          carry = [];
           lineEnd = i;
         }
       }
-      carry = buf.subarray(0, lineEnd);
+      carry.unshift(chunk.subarray(0, lineEnd));
     }
     if (position === 0 && tail.length < max) {
       takeLine(carry);
@@ -170,8 +176,15 @@ export function readSessionMessages(
     return [];
   }
 
-  if (typeof maxMessages === "number" && Number.isFinite(maxMessages)) {
-    return readTranscriptTailMessages(filePath, Math.max(0, Math.floor(maxMessages)));
+  const max =
+    typeof maxMessages === "number" && Number.isFinite(maxMessages)
+      ? Math.max(0, Math.floor(maxMessages))
+      : undefined;
+  if (max !== undefined) {
+    const tail = readTranscriptTailMessages(filePath, max);
+    if (tail) {
+      return tail;
+    }
   }
   const lines = fs.readFileSync(filePath, "utf-8").split(/\r?\n/);
   const messages: unknown[] = [];
@@ -180,6 +193,9 @@ export function readSessionMessages(
     if (message !== undefined) {
       messages.push(message);
     }
+  }
+  if (max !== undefined) {
+    return max === 0 ? [] : messages.slice(-max);
   }
   return messages;
 }
