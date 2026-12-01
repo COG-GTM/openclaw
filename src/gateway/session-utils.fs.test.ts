@@ -583,6 +583,58 @@ describe("readSessionMessages", () => {
       expect(readSessionMessages(sessionId, storePath, undefined, max)).toEqual(all.slice(-max));
     }
   });
+  test("maxMessages reads only the end of a large transcript", () => {
+    const sessionId = "tail-early-stop";
+    const transcriptPath = path.join(tmpDir, `${sessionId}.jsonl`);
+    const lines = [JSON.stringify({ type: "session", version: 1, id: sessionId })];
+    for (let i = 0; i < 2000; i += 1) {
+      lines.push(
+        JSON.stringify({ message: { role: "user", content: `${i} ${"x".repeat(1000)}` } }),
+      );
+    }
+    fs.writeFileSync(transcriptPath, `${lines.join("\n")}\n`, "utf-8");
+    const size = fs.statSync(transcriptPath).size;
+
+    const readSync = vi.spyOn(fs, "readSync");
+    const readFileSync = vi.spyOn(fs, "readFileSync");
+    try {
+      const out = readSessionMessages(sessionId, storePath, undefined, 5);
+      expect(out.map((m) => String((m as { content: string }).content).split(" ")[0])).toEqual([
+        "1995",
+        "1996",
+        "1997",
+        "1998",
+        "1999",
+      ]);
+      expect(readFileSync).not.toHaveBeenCalled();
+      const bytesRead = readSync.mock.results.reduce(
+        (sum, r) => sum + (typeof r.value === "number" ? r.value : 0),
+        0,
+      );
+      expect(bytesRead).toBeGreaterThan(0);
+      expect(bytesRead).toBeLessThan(size / 4);
+    } finally {
+      readSync.mockRestore();
+      readFileSync.mockRestore();
+    }
+  });
+
+  test("maxMessages handles one record spanning many read chunks", () => {
+    const sessionId = "tail-huge-record";
+    const transcriptPath = path.join(tmpDir, `${sessionId}.jsonl`);
+    const big = "y".repeat(3 * 1024 * 1024);
+    const lines = [
+      JSON.stringify({ message: { role: "user", content: "before" } }),
+      JSON.stringify({ message: { role: "assistant", content: big } }),
+      JSON.stringify({ message: { role: "user", content: "after" } }),
+    ];
+    fs.writeFileSync(transcriptPath, lines.join("\n"), "utf-8");
+
+    const all = readSessionMessages(sessionId, storePath);
+    for (const max of [1, 2, 3, 4]) {
+      expect(readSessionMessages(sessionId, storePath, undefined, max)).toEqual(all.slice(-max));
+    }
+  });
 });
 
 describe("readSessionPreviewItemsFromTranscript", () => {
